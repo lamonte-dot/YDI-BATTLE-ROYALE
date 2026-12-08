@@ -1,0 +1,99 @@
+# Auto-merge: squash-merges LaMonte's own pull requests once the repo's tests pass (npm test, when the repo has
+# one), then starts this repo's deploy workflows for the files that changed. A merge made by this workflow
+# doesn't start the push deploys by itself, so each workflow that runs on a push to this branch (and whose
+# paths match) is started with workflow_dispatch instead.
+# Only pull requests opened by lamonte-dot from a branch in this repo (never a fork), not drafts.
+# Only the exact commit that was tested gets merged; a new push re-runs the tests first.
+# To stop it: open the pull request as a draft, or disable this workflow in the Actions tab.
+name: Auto-merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'lamonte-dot' &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      BASE: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test (when the repo has an npm test)
+        run: |
+          if [ -f package.json ] && node -e 'const t=(require("./package.json").scripts||{}).test||"";process.exit(t&&!/no test specified/.test(t)?0:1)'; then
+            if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+            npm test
+          else
+            echo "No npm test here; the deploy workflows run their own checks."
+          fi
+      - name: Squash and merge
+        run: |
+          gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" --name-only > "$RUNNER_TEMP/changed.txt"
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$SHA"
+      - name: Start the deploys for what changed
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, subprocess, yaml
+          base = os.environ["BASE"]; repo = os.environ["GITHUB_REPOSITORY"]
+          changed = [l.strip() for l in open(os.path.join(os.environ["RUNNER_TEMP"], "changed.txt")) if l.strip()]
+          def rx(p):  # GitHub path filter: ** any folders, * within one folder, ? one character
+              out, i = "", 0
+              while i < len(p):
+                  if p.startswith("**/", i): out += "(?:.*/)?"; i += 3
+                  elif p.startswith("**", i): out += ".*"; i += 2
+                  elif p[i] == "*": out += "[^/]*"; i += 1
+                  elif p[i] == "?": out += "[^/]"; i += 1
+                  else: out += re.escape(p[i]); i += 1
+              return re.compile(out + r"\Z")
+          def hit(pats, f): return any(rx(p).match(f) for p in pats or [])
+          def wants(push):
+              push = push or {}
+              br = push.get("branches")
+              if br and not any(rx(b).match(base) for b in br): return False
+              if push.get("branches-ignore") and any(rx(b).match(base) for b in push["branches-ignore"]): return False
+              inc, exc = push.get("paths"), push.get("paths-ignore")
+              if inc is not None:
+                  keep = []
+                  for f in changed:  # a "!" pattern later in the list takes a file back out
+                      on = False
+                      for p in inc: on = (not rx(p[1:]).match(f)) and on if p.startswith("!") else on or bool(rx(p).match(f))
+                      if on: keep.append(f)
+                  return bool(keep)
+              if exc is not None: return any(not hit(exc, f) for f in changed)
+              return True
+          for path in sorted(glob.glob(".github/workflows/*.y*ml")):
+              name = os.path.basename(path)
+              if name.startswith("auto-merge"): continue
+              try: d = yaml.safe_load(open(path)) or {}
+              except Exception as e: print("Skipped", name, e); continue
+              on = d.get("on", d.get(True))
+              if isinstance(on, str): on = {on: None}
+              if isinstance(on, list): on = {k: None for k in on}
+              if not isinstance(on, dict) or "push" not in on or not wants(on.get("push")): continue
+              if "workflow_dispatch" not in on: print("::warning::" + name + " needs a deploy but has no workflow_dispatch, so it can't be started"); continue
+              r = subprocess.run(["gh", "workflow", "run", name, "--repo", repo, "--ref", base], capture_output=True, text=True)
+              print(("Started " if r.returncode == 0 else "::warning::Couldn't start ") + name, r.stderr.strip())
+          PY
